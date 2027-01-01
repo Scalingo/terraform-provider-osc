@@ -3,6 +3,8 @@
 
 package xstrings
 
+//go:generate go run ./internal/genwidth
+
 import (
 	"unicode"
 	"unicode/utf8"
@@ -19,14 +21,11 @@ func Len(str string) int {
 // It may also contain ASCII apostrophes and hyphens, but cannot start with them.
 // The classification does not use the system locale.
 func WordCount(str string) int {
-	var r rune
-	var size, n int
+	var n int
 
 	inWord := false
 
-	for len(str) > 0 {
-		r, size = utf8.DecodeRuneInString(str)
-
+	for _, r := range str {
 		switch {
 		case isAlphabet(r):
 			if !inWord {
@@ -40,8 +39,6 @@ func WordCount(str string) int {
 		default:
 			inWord = false
 		}
-
-		str = str[size:]
 	}
 
 	return n
@@ -49,49 +46,84 @@ func WordCount(str string) int {
 
 // Checks r is a letter but not a CJK ideograph.
 func isAlphabet(r rune) bool {
-	return unicode.IsLetter(r) && !unicode.Is(unicode.Han, r)
+	// Latin-1 contains no Han ideographs.
+	return unicode.IsLetter(r) && (r <= unicode.MaxLatin1 || !unicode.Is(unicode.Han, r))
 }
 
-// Width returns string width in monotype font.
-// Multi-byte characters are usually twice the width of single byte characters.
-//
-// Algorithm comes from `mb_strwidth` in PHP.
-// http://php.net/manual/en/function.mb-strwidth.php
-func Width(str string) int {
-	var r rune
-	var size, n int
+// Width-related code point boundaries shared by Width, RuneWidth and
+// WidthGraphemes.
+const (
+	asciiLimit          = 0x80
+	asciiPrintableStart = 0x20
+	asciiDelete         = 0x7f
+	c1ControlStart      = 0xa0
+)
 
-	for len(str) > 0 {
-		r, size = utf8.DecodeRuneInString(str)
+// asciiWidth returns the width of a single ASCII byte, shared by RuneWidth and
+// WidthGraphemes. Control codes (including NUL and DEL) have width 0.
+func asciiWidth(b byte) int {
+	if b >= asciiPrintableStart && b < asciiDelete {
+		return 1
+	}
+
+	return 0
+}
+
+// Width returns the display width of str in a monospaced terminal, in cells.
+//
+// It is the sum of RuneWidth over all runes in str. Width is not grapheme
+// cluster aware: multi-rune sequences such as emoji ZWJ sequences, flags,
+// skin tone modifiers and variation selectors are measured rune by rune and
+// will over- or under-count their terminal cell width. Use WidthGraphemes for
+// strings that may contain complex emoji or combining sequences.
+func Width(str string) int {
+	n := 0
+	for _, r := range str {
 		n += RuneWidth(r)
-		str = str[size:]
 	}
 
 	return n
 }
 
-// RuneWidth returns character width in monotype font.
-// Multi-byte characters are usually twice the width of single byte characters.
+// RuneWidth returns the display width of r in a monospaced terminal, in cells.
 //
-// Algorithm comes from `mb_strwidth` in PHP.
-// http://php.net/manual/en/function.mb-strwidth.php
+// The width tables are generated from Python's wcwidth package
+// (https://github.com/jquast/wcwidth, Unicode 18.0), which derives them from
+// Unicode's Default_Ignorable_Code_Point, Grapheme_Extend, General_Category
+// and East_Asian_Width properties. Fonts and terminal emulators may differ.
+//
+// RuneWidth returns 0 for values that are not valid Unicode scalar values,
+// C0/C1 control codes, default-ignorable code points, combining marks and
+// other characters in the wcwidth zero-width table; 2 for East Asian Wide or
+// Fullwidth characters and regional indicators; and 1 for everything else,
+// including East Asian Ambiguous characters.
+//
+// Unlike POSIX wcwidth(), invalid scalar values and control codes return 0
+// instead of -1 so that Width and ExpandTabs never produce negative column
+// counts. U+00AD SOFT HYPHEN and the 13 Prepended_Concatenation_Mark format
+// characters keep width 1, as required by the Unicode standard.
 func RuneWidth(r rune) int {
-	switch {
-	case r == utf8.RuneError || r < '\x20':
+	if !utf8.ValidRune(r) {
 		return 0
+	}
 
-	case '\x20' <= r && r < '\u2000':
-		return 1
+	// Fast path for ASCII.
+	if r < asciiLimit {
+		return asciiWidth(byte(r))
+	}
 
-	case '\u2000' <= r && r < '\uFF61':
-		return 2
+	// POSIX wcwidth() returns -1 for C0/C1 control codes; xstrings uses 0.
+	if r < c1ControlStart {
+		return 0
+	}
 
-	case '\uFF61' <= r && r < '\uFFA0':
-		return 1
+	if inWidthRanges(r, zeroWidthRanges) {
+		return 0
+	}
 
-	case '\uFFA0' <= r:
+	if inWidthRanges(r, wideEastAsianRanges) {
 		return 2
 	}
 
-	return 0
+	return 1
 }

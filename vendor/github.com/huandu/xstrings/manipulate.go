@@ -8,7 +8,9 @@ import (
 	"unicode/utf8"
 )
 
-// Reverse a utf8 encoded string.
+// Reverse reverses the runes in str, treating each invalid UTF-8 byte as a
+// separate unit. Reordered bytes can form a valid rune, so reversing twice
+// may not restore the original string if it contains invalid UTF-8.
 func Reverse(str string) string {
 	var size int
 
@@ -36,7 +38,7 @@ func Reverse(str string) string {
 //
 // Otherwise, Slice will panic as out of range.
 func Slice(str string, start, end int) string {
-	var size, startPos, endPos int
+	var startPos, endPos int
 
 	origin := str
 
@@ -48,33 +50,42 @@ func Slice(str string, start, end int) string {
 		end -= start
 	}
 
-	for start > 0 && len(str) > 0 {
-		_, size = utf8.DecodeRuneInString(str)
+	pos := -1
+	for i := range str {
+		if start == 0 {
+			pos = i
+			break
+		}
 		start--
-		startPos += size
-		str = str[size:]
 	}
-
 	if start > 0 {
 		panic("out of range")
 	}
+	if pos < 0 {
+		pos = len(str)
+	}
+	startPos = pos
 
 	if end < 0 {
 		return origin[startPos:]
 	}
 
-	endPos = startPos
-
-	for end > 0 && len(str) > 0 {
-		_, size = utf8.DecodeRuneInString(str)
+	str = str[startPos:]
+	pos = -1
+	for i := range str {
+		if end == 0 {
+			pos = i
+			break
+		}
 		end--
-		endPos += size
-		str = str[size:]
 	}
-
-	if len(str) == 0 && (start > 0 || end > 0) {
+	if end > 0 {
 		panic("out of range")
 	}
+	if pos < 0 {
+		pos = len(str)
+	}
+	endPos = startPos + pos
 
 	return origin[startPos:endPos]
 }
@@ -132,7 +143,8 @@ func LastPartition(str, sep string) (head, match, tail string) {
 //
 // If index is out of range of dst, panic with out of range.
 func Insert(dst, src string, index int) string {
-	return Slice(dst, 0, index) + src + Slice(dst, index, -1)
+	suffix := Slice(dst, index, -1)
+	return dst[:len(dst)-len(suffix)] + src + suffix
 }
 
 // Scrub replaces invalid UTF-8 bytes and valid U+FFFD replacement characters in str with repl.
@@ -190,7 +202,7 @@ func Scrub(str, repl string) string {
 // WordSplit splits a string into words. Returns a slice of words.
 // If there is no word in a string, return nil.
 //
-// A word consists of Unicode letters, excluding certain CJK ideograph ranges.
+// A word consists of Unicode letters, excluding Han ideographs.
 // It may also contain ASCII apostrophes and hyphens, but cannot start with them.
 // The classification does not use the system locale.
 func WordSplit(str string) []string {
