@@ -43,20 +43,22 @@ func toCamelCase(str string, isBig bool) string {
 	}
 
 	buf := &stringBuilder{}
-	var isFirstRuneUpper bool
+	var isFirstRuneCapitalized bool
 	var r0, r1 rune
+	var r0Unit, r1Unit string
 	var size int
 
 	// leading connector will appear in output.
 	for len(str) > 0 {
 		r0, size = utf8.DecodeRuneInString(str)
+		r0Unit = str[:size]
 		str = str[size:]
 
 		if !isConnector(r0) {
-			isFirstRuneUpper = unicode.IsUpper(r0)
+			isFirstRuneCapitalized = isCapitalizedRune(r0)
 
 			if isBig {
-				r0 = unicode.ToUpper(r0)
+				r0 = unicode.ToTitle(r0)
 			} else {
 				r0 = unicode.ToLower(r0)
 			}
@@ -64,46 +66,47 @@ func toCamelCase(str string, isBig bool) string {
 			break
 		}
 
-		buf.WriteRune(r0)
+		buf.WriteString(r0Unit)
 	}
 
 	if len(str) == 0 {
 		// A special case for a string contains only 1 rune.
 		// A connector is already written by the loop above.
 		if size != 0 && !isConnector(r0) {
-			buf.WriteRune(r0)
+			writeUnit(buf, r0, r0Unit)
 		}
 
 		return buf.String()
 	}
 
 	for len(str) > 0 {
-		r1 = r0
+		r1, r1Unit = r0, r0Unit
 		r0, size = utf8.DecodeRuneInString(str)
+		r0Unit = str[:size]
 		str = str[size:]
 
 		if isConnector(r0) && isConnector(r1) {
-			buf.WriteRune(r1)
+			buf.WriteString(r1Unit)
 			continue
 		}
 
 		if isConnector(r1) {
-			isFirstRuneUpper = unicode.IsUpper(r0)
-			r0 = unicode.ToUpper(r0)
+			isFirstRuneCapitalized = isCapitalizedRune(r0)
+			r0 = unicode.ToTitle(r0)
 		} else {
-			if isFirstRuneUpper {
-				if unicode.IsUpper(r0) {
+			if isFirstRuneCapitalized {
+				if isCapitalizedRune(r0) {
 					r0 = unicode.ToLower(r0)
 				} else {
-					isFirstRuneUpper = false
+					isFirstRuneCapitalized = false
 				}
 			}
 
-			buf.WriteRune(r1)
+			writeUnit(buf, r1, r1Unit)
 		}
 	}
 
-	buf.WriteRune(r0)
+	writeUnit(buf, r0, r0Unit)
 	return buf.String()
 }
 
@@ -244,6 +247,15 @@ const (
 	otherWord
 )
 
+// isCapitalizedRune reports whether r starts a capitalized word: uppercase
+// letters (Lu) and titlecase letters (Lt) such as ǅ are both treated as
+// capitalized. It is only a word-boundary predicate for case conversions.
+// It does not mean ToUpper and ToTitle are interchangeable: ToTitle must be
+// used whenever a titlecase form is required in the output.
+func isCapitalizedRune(r rune) bool {
+	return unicode.IsUpper(r) || unicode.IsTitle(r)
+}
+
 func nextWord(str string) (wt wordType, word, remaining string) {
 	if len(str) == 0 {
 		return
@@ -284,7 +296,12 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 		for len(remaining) > 0 {
 			r, size = nextValidRune(remaining, r)
 
-			if !unicode.IsPunct(r) {
+			// '_' and '-' are both punctuation and connectors. A connector
+			// must start its own word so that it can be converted to the
+			// target connector, instead of being absorbed here and emitted
+			// verbatim (which would leave e.g. ToKebabCase("a._b") as
+			// "a._b" rather than "a.-b").
+			if !unicode.IsPunct(r) || isConnector(r) {
 				break
 			}
 
@@ -292,7 +309,7 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 			remaining = remaining[size:]
 		}
 
-	case unicode.IsUpper(r):
+	case isCapitalizedRune(r):
 		wt = upperCaseWord
 		remaining = remaining[size:]
 
@@ -303,7 +320,7 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 		r, size = nextValidRune(remaining, r)
 
 		switch {
-		case unicode.IsUpper(r):
+		case isCapitalizedRune(r):
 			prevSize := size
 			offset += size
 			remaining = remaining[size:]
@@ -311,7 +328,7 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 			for len(remaining) > 0 {
 				r, size = nextValidRune(remaining, r)
 
-				if !unicode.IsUpper(r) {
+				if !isCapitalizedRune(r) {
 					break
 				}
 
@@ -335,7 +352,7 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 			for len(remaining) > 0 {
 				r, size = nextValidRune(remaining, r)
 
-				if !isAlphabet(r) || unicode.IsUpper(r) {
+				if !isAlphabet(r) || isCapitalizedRune(r) {
 					break
 				}
 
@@ -351,7 +368,7 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 		for len(remaining) > 0 {
 			r, size = nextValidRune(remaining, r)
 
-			if !isAlphabet(r) || unicode.IsUpper(r) {
+			if !isAlphabet(r) || isCapitalizedRune(r) {
 				break
 			}
 
@@ -395,21 +412,25 @@ func nextWord(str string) (wt wordType, word, remaining string) {
 }
 
 func nextValidRune(str string, prev rune) (r rune, size int) {
-	var sz int
+	for i, ch := range str {
+		if ch != utf8.RuneError {
+			size = i + utf8.RuneLen(ch)
+			rem := str[size:]
 
-	for len(str) > 0 {
-		r, sz = utf8.DecodeRuneInString(str)
-		size += sz
-
-		if r != utf8.RuneError {
-			return
+			// Include combining marks in the base rune's size so a word
+			// boundary never separates a letter from its accents.
+			for j, mark := range rem {
+				if !unicode.IsMark(mark) {
+					size += j
+					return ch, size
+				}
+			}
+			size += len(rem)
+			return ch, size
 		}
-
-		str = str[sz:]
 	}
 
-	r = prev
-	return
+	return prev, len(str)
 }
 
 func toLower(buf *stringBuilder, wt wordType, str string, connector rune) {
@@ -422,42 +443,80 @@ func toLower(buf *stringBuilder, wt wordType, str string, connector rune) {
 
 	for len(str) > 0 {
 		r, size := utf8.DecodeRuneInString(str)
-		str = str[size:]
 
 		if isConnector(r) {
 			buf.WriteRune(connector)
-		} else if unicode.IsUpper(r) {
+		} else if isCapitalizedRune(r) {
 			buf.WriteRune(unicode.ToLower(r))
+		} else if size == 1 {
+			// Preserve invalid bytes that decode to utf8.RuneError.
+			buf.WriteByte(str[0])
 		} else {
 			buf.WriteRune(r)
 		}
+
+		str = str[size:]
 	}
 }
 
 // SwapCase will swap characters case from upper to lower or lower to upper.
+//
+// It uses Unicode simple case mappings: uppercase (Lu) and titlecase (Lt)
+// letters are mapped with the simple lowercase mapping, and lowercase (Ll)
+// letters with the simple uppercase mapping. The lowercase branch must stay
+// on the uppercase mapping, not the titlecase mapping: for example, 46
+// Georgian lowercase letters have an identity titlecase mapping, so ა would
+// stay unchanged instead of becoming Ა.
+//
+// SwapCase is not an involution for cased digraphs: ǅ → ǆ → Ǆ → ǆ.
 func SwapCase(str string) string {
-	var r rune
-	var size int
+	var buf stringBuilder
+	start := 0
 
-	buf := &stringBuilder{}
-
-	for len(str) > 0 {
-		r, size = utf8.DecodeRuneInString(str)
+	for i, r := range str {
+		var mapped rune
 
 		switch {
-		case unicode.IsUpper(r):
-			buf.WriteRune(unicode.ToLower(r))
+		case 'a' <= r && r <= 'z':
+			mapped = r - 'a' + 'A'
+
+		case 'A' <= r && r <= 'Z':
+			mapped = r - 'A' + 'a'
+
+		case r < utf8.RuneSelf:
+			continue
+
+		case isCapitalizedRune(r):
+			mapped = unicode.ToLower(r)
 
 		case unicode.IsLower(r):
-			buf.WriteRune(unicode.ToUpper(r))
+			mapped = unicode.ToUpper(r)
 
 		default:
-			buf.WriteString(str[:size])
+			continue
 		}
 
-		str = str[size:]
+		if mapped == r {
+			continue
+		}
+
+		if start == 0 {
+			buf.Grow(len(str))
+		}
+
+		// Copy untouched spans verbatim, including any invalid UTF-8 bytes.
+		if start < i {
+			buf.WriteString(str[start:i])
+		}
+		buf.WriteRune(mapped)
+		start = i + utf8.RuneLen(r)
 	}
 
+	if start == 0 {
+		return str
+	}
+
+	buf.WriteString(str[start:])
 	return buf.String()
 }
 
@@ -499,46 +558,62 @@ func FirstRuneToLower(str string) string {
 	return buf.String()
 }
 
-// Shuffle randomizes runes in a string and returns the result.
-// It uses default random source in `math/rand`.
+// Shuffle randomizes the order of the runes in str using the default
+// source in math/rand. Each invalid UTF-8 byte is shuffled as a separate
+// unit. The bytes can form a valid rune in their new order.
 func Shuffle(str string) string {
 	if str == "" {
 		return str
 	}
 
-	runes := []rune(str)
+	_, units := splitRuneUnits(str)
 	index := 0
 
-	for i := len(runes) - 1; i > 0; i-- {
+	for i := len(units) - 1; i > 0; i-- {
 		index = rand.Intn(i + 1)
 
 		if i != index {
-			runes[i], runes[index] = runes[index], runes[i]
+			units[i], units[index] = units[index], units[i]
 		}
 	}
 
-	return string(runes)
+	buf := &stringBuilder{}
+	buf.Grow(len(str))
+
+	for _, unit := range units {
+		buf.WriteString(unit)
+	}
+
+	return buf.String()
 }
 
-// ShuffleSource randomizes runes in a string with given random source.
+// ShuffleSource shuffles the runes in str using src. As with Shuffle,
+// reordered invalid UTF-8 bytes can form a valid rune.
 func ShuffleSource(str string, src rand.Source) string {
 	if str == "" {
 		return str
 	}
 
-	runes := []rune(str)
+	_, units := splitRuneUnits(str)
 	index := 0
 	r := rand.New(src)
 
-	for i := len(runes) - 1; i > 0; i-- {
+	for i := len(units) - 1; i > 0; i-- {
 		index = r.Intn(i + 1)
 
 		if i != index {
-			runes[i], runes[index] = runes[index], runes[i]
+			units[i], units[index] = units[index], units[i]
 		}
 	}
 
-	return string(runes)
+	buf := &stringBuilder{}
+	buf.Grow(len(str))
+
+	for _, unit := range units {
+		buf.WriteString(unit)
+	}
+
+	return buf.String()
 }
 
 // Successor returns the successor to string.
@@ -554,7 +629,9 @@ func ShuffleSource(str string, src rand.Source) string {
 // the result is "8a_10".
 //
 // If there is no alphanumeric rune, the rightmost rune will be increased by 1
-// regardless whether the result is a valid rune or not.
+// regardless whether the result is a valid rune or not. An invalid UTF-8 byte
+// is not a rune: it is kept unchanged and is never used as the increment
+// target.
 //
 // Only following characters are alphanumeric.
 //   - a - z
@@ -577,7 +654,7 @@ func Successor(str string) string {
 
 	var r rune
 	carry := ' '
-	runes := []rune(str)
+	runes, units := splitRuneUnits(str)
 	l := len(runes)
 	lastAlphanumeric := l
 	lastKind := invalidRuneKind
@@ -636,25 +713,26 @@ func Successor(str string) string {
 		buf := &stringBuilder{}
 		buf.Grow(l + 4) // Reserve enough space for write.
 
-		if lastAlphanumeric != 0 {
-			buf.WriteString(string(runes[:lastAlphanumeric]))
+		for _, unit := range units[:lastAlphanumeric] {
+			buf.WriteString(unit)
 		}
 
 		buf.WriteRune(carry)
-
-		for _, r = range runes[lastAlphanumeric:] {
-			buf.WriteRune(r)
-		}
-
+		writeUnits(buf, runes, units, lastAlphanumeric)
 		return buf.String()
 	}
 
-	// No alphanumeric character. Simply increase last rune's value.
-	if lastAlphanumeric == l {
+	// No alphanumeric character. Simply increase last rune's value. An
+	// invalid byte is not a rune, so leave it as is instead of rewriting it
+	// as U+FFFD.
+	if lastAlphanumeric == l && !isInvalidByteUnit(runes[l-1], units[l-1]) {
 		runes[l-1]++
 	}
 
-	return string(runes)
+	buf := &stringBuilder{}
+	buf.Grow(len(str))
+	writeUnits(buf, runes, units, 0)
+	return buf.String()
 }
 
 // runeKind is the kind of a rune which Successor can increase.
